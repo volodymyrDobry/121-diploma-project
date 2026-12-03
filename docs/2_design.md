@@ -619,6 +619,178 @@ erDiagram
 - **WEATHER_SNAPSHOTS** — «чорна скринька» прогнозу (status `OK|UNAVAILABLE`, `from_cache`), на яку
   посилаються маршрути. **TRACKED_*/SIM_*** — рантайм-стани бортів у трекінгу та симуляції.
 
+### Специфікація полів (data dictionary)
+
+Детальний опис кожної таблиці: поле, тип, ключ/обмеження та призначення.
+
+#### `drone-service`
+
+**`manufacturers` / `gnss` / `com_links` / `nav_features`** (довідники, однакова структура)
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | int | PK | Ідентифікатор запису |
+| name | varchar(128) | NOT NULL, UK (`manufacturers`) | Назва (виробник / система GNSS / канал зв'язку / навігаційна функція) |
+
+**`drone_types`** — профіль моделі борта
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | int | PK | Ідентифікатор типу |
+| name | varchar(128) | NOT NULL | Назва моделі |
+| manufacturer_id | int | FK → `manufacturers` | Виробник |
+| max_range_m | int | CHECK > 0 | Максимальна дальність, м |
+| cruise_speed_kmh | int | CHECK > 0 | Крейсерська швидкість, км/год |
+| endurance_min_m | int | CHECK > 0 | Тривалість польоту, хв |
+| service_ceiling_m | int | CHECK > 0 | Практична стеля, м |
+| min_agl_m | int | CHECK > 0 | Мінімальна висота над рельєфом, м |
+| turn_radius_m | int | CHECK > 0 | Радіус розвороту, м |
+| payload_kg | numeric(6,2) | CHECK > 0 | Максимальний вантаж, кг |
+| max_wind_kmh | int | CHECK > 0 | Гранична сила вітру, км/год |
+| fuel_capacity_l | numeric(8,2) | CHECK ≥ 0 | Запас пального, л |
+| temp_min_c | int | CHECK temp_min_c < temp_max_c | Нижня межа робочої температури, °C |
+| temp_max_c | int | — | Верхня межа робочої температури, °C |
+| jamming_resistance | varchar(8) | ENUM LOW / MEDIUM / HIGH | Стійкість до РЕБ |
+
+> Зв'язки M:N із довідниками реалізовано таблицями-посередниками `drone_type_gnss`,
+> `drone_type_com_links`, `drone_type_nav_features` (пари FK, композитний PK).
+
+**`drone_units`** — фізичні екземпляри (стік)
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор одиниці |
+| ref_id | varchar(32) | UK, NOT NULL | Серійний номер, напр. `SPS-0005` (унікальний по всьому флоту) |
+| drone_type_id | int | FK → `drone_types` | Тип борта |
+| status | varchar(16) | ENUM IN_STOCK / ALLOCATED | Стан: у стоку / зайнятий операцією |
+
+#### `threat-service` (PostgreSQL + PostGIS)
+
+**`threat_types`** — каталог типів загроз
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | int | PK | Ідентифікатор типу |
+| name | varchar(128) | UK, NOT NULL | Назва засобу |
+| category | varchar(16) | ENUM EW / AIR_DEFENSE | Клас: РЕБ (глушіння) / ППО (кінетика) |
+| effective_radius_m | int | CHECK > 0 | Дефолтний радіус зони дії, м |
+| severity | numeric(3,2) | CHECK 0..1 | Базова серйозність впливу |
+| created_at / updated_at | timestamptz | DEFAULT now() | Часові мітки |
+
+**`threat_emplacements`** — розміщення загроз
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор розміщення |
+| threat_type_id | int | FK → `threat_types` | Тип засобу |
+| location | geography(Point,4326) | NOT NULL, **GiST** | Координата центра зони (WGS-84) |
+| radius_override_m | int | NULL; CHECK > 0 | Перевизначення радіуса (інакше береться з типу) |
+| status | varchar(16) | ENUM ACTIVE / INACTIVE / DESTROYED | Стан; м'яке видалення |
+| confidence | numeric(3,2) | CHECK 0..1 | Достовірність даних |
+| source | varchar(16) | ENUM MANUAL | Джерело запису |
+| last_confirmed_at | timestamptz | NULL | Остання дата підтвердження (свіжість) |
+
+#### `operation-service` (PostgreSQL + PostGIS)
+
+**`operations`** — операція доставки
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор операції |
+| name | varchar(255) | NOT NULL | Назва операції |
+| status | varchar(16) | ENUM DRAFT / CONFIRMED | Стан життєвого циклу |
+| planned_departure_at | timestamptz | NULL | Планований час вильоту (для прогнозу) |
+| created_at | timestamptz | DEFAULT now() | Час створення |
+| version | int | NOT NULL, DEFAULT 0 | Лічильник для optimistic locking |
+
+**`legs`** — лег (відрізок) операції
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор лега |
+| operation_id | bigint | FK → `operations` | Батьківська операція |
+| seq | int | NOT NULL | Порядковий номер лега |
+| origin | geography(Point,4326) | NOT NULL | Точка старту |
+| destination | geography(Point,4326) | NOT NULL | Точка призначення |
+
+**`routes`** — альтернативний маршрут лега
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор маршруту |
+| leg_id | bigint | FK → `legs` | Лег, якому належить маршрут |
+| source | varchar(16) | ENUM PLANNED / MANUAL | Походження маршруту |
+| lambda_risk | numeric(10,2) | CHECK ≥ 0 | Вага ризику в функції вартості |
+| distance_m | numeric(12,2) | CHECK ≥ 0 | Довжина траси, м |
+| chosen | boolean | DEFAULT false | Чи обрано маршрут оператором |
+| waypoints | geography(LineString,4326) | NOT NULL, **GiST** | Геометрія траси |
+| departure_at | timestamptz | NULL | Час вильоту, для якого пораховано |
+| weather_applied | boolean | DEFAULT false | Чи враховано прогноз |
+| weather_snapshot_id | uuid | NULL (ref → weather-service) | Знімок прогнозу (крос-контекст) |
+| created_at | timestamptz | DEFAULT now() | Час побудови |
+
+**`route_drones`** — кандидат-борт для маршруту (скоринг)
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор запису |
+| route_id | bigint | FK → `routes` | Маршрут |
+| drone_type_id | int | ref → drone-service | Тип борта-кандидата (крос-контекст) |
+| eta_min | numeric(8,2) | CHECK ≥ 0 | Очікуваний час у дорозі, хв (з вітром) |
+| p_delivery | numeric(4,3) | CHECK 0..1 | Ймовірність дольоту |
+| feasible | boolean | NOT NULL | Чи здатен борт пройти маршрут |
+| limitation | varchar(16) | ENUM RANGE / WIND / TEMPERATURE; NULL | Причина непридатності (якщо є) |
+| chosen | boolean | DEFAULT false | Чи обрано борт |
+
+**`assignments`** — наряд (після `confirm`)
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| id | bigint | PK | Ідентифікатор наряду |
+| operation_id | bigint | FK → `operations` | Операція |
+| leg_id | bigint | FK → `legs` | Лег |
+| route_id | bigint | FK → `routes` | Обраний маршрут |
+| drone_unit_ref | varchar(32) | ref → drone-service | Серійник, знятий зі стоку (крос-контекст) |
+
+#### Рантайм-контексти (weather · tracking · simulation)
+
+**`weather_snapshots`** / **`weather_points`** / **`weather_hourly`** — «чорна скринька» прогнозу
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| weather_snapshots.id | uuid | PK | Ідентифікатор знімка |
+| weather_snapshots.status | varchar(16) | ENUM OK / UNAVAILABLE | Стан прогнозу |
+| weather_snapshots.from_cache | boolean | NOT NULL | Чи взято з кешу |
+| weather_points.snapshot_id | uuid | FK → `weather_snapshots` | Знімок |
+| weather_points.lat / lon | numeric(9,6) | NOT NULL | Координата вузла сітки (крок 0.25°) |
+| weather_hourly.point_id | bigint | FK → `weather_points` | Вузол сітки |
+| weather_hourly.time | timestamptz | NOT NULL | Година прогнозу |
+| weather_hourly.wind_speed_kmh | numeric(6,2) | — | Швидкість вітру (та `wind_gust_kmh`, `temperature_c`, `precipitation_mm`, `visibility_m`) |
+
+**`tracked_operations`** / **`tracked_drones`** — трекінг
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| tracked_operations.operation_ref_id | varchar(16) | PK | Посилання `op-{id}` |
+| tracked_operations.status | varchar(24) | ENUM AWAITING_LAUNCH / IN_PROGRESS | Стан трекінгу |
+| tracked_drones.operation_ref_id | varchar(16) | FK → `tracked_operations` | Операція |
+| tracked_drones.drone_ref_id | varchar(32) | NOT NULL | Серійник борта |
+| tracked_drones.status | varchar(16) | ENUM AT_SOURCE / IN_FLIGHT / SIGNAL_LOST / INTERRUPTED | Стан борта |
+| tracked_drones.last_lat / last_lon | numeric(9,6) | NULL | Остання відома позиція |
+| tracked_drones.recorded_at | timestamptz | NOT NULL | Час останньої події |
+
+**`simulations`** / **`sim_drone_runs`** — симуляція
+
+| Поле | Тип | Ключ / обмеження | Опис |
+|---|---|---|---|
+| simulations.operation_id | bigint | PK | Операція, що симулюється |
+| simulations.status | varchar(16) | ENUM RUNNING / COMPLETED | Стан симуляції |
+| simulations.speed_factor | numeric(6,2) | CHECK 0.1..1000 | Коефіцієнт швидкості |
+| sim_drone_runs.operation_id | bigint | FK → `simulations` | Симуляція |
+| sim_drone_runs.status | varchar(16) | ENUM PENDING / IN_FLIGHT / SIGNAL_LOST / COMPLETED / INTERRUPTED | Стан прогону |
+| sim_drone_runs.progress_pct | numeric(5,2) | CHECK 0..100 | Прогрес, % |
+| sim_drone_runs.p_delivery | numeric(4,3) | CHECK 0..1 | Підсумкова ймовірність дольоту |
+
 **План індексації:** GiST на `geography`-полях (`threat_emplacements.location`, `routes.waypoints`);
 B-Tree на FK та `status`; унікальний індекс на `drone_units.ref_id`; B-Tree на `weather_points
 (snapshot_id)` і `tracked_drones(operation_ref_id)`.
